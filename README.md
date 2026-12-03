@@ -26,20 +26,9 @@
 Боевой режим (за HTTPS-прокси):
     SUPABASE_URL=... SUPABASE_ANON_KEY=... SUPABASE_SERVICE_ROLE_KEY=... COOKIE_SECURE=1 PORT=3000 npm start
 
-## Единый вход NMCHV (login.nmchv.ru)
+## Единый вход NMCHV
 
-Демонстрационный режим скрыт. На странице входа добавлена кнопка «Войти через login.nmchv.ru».
-
-### Callback URL в Supabase Auth
-
-В настройках Supabase Auth (Authentication → URL Configuration) нужно добавить redirect-URL обратного вызова tutora:
-
-    https://<tutor-домен>/auth/callback
-
-Например для продакшена:
-    https://tutor.nmchv.ru/auth/callback
-
-После успешного входа на `login.nmchv.ru` браузер перенаправляется на этот адрес с параметром `?token=<JWT>`. Сервис сохраняет токен в HttpOnly-cookie `sb-token` и возвращает пользователя в приложение.
+Статический клиент поддерживает вход через `https://www.login.nmchv.ru` с короткоживущим одноразовым кодом, который обменивается через Supabase Edge Function. Токены не помещаются в URL. Регистрация новых пользователей выполняется в центральном кабинете; в Tutor остаётся вход по тем же данным Supabase Auth. Старый серверный callback не использовать.
 
 ## Схема базы данных
 
@@ -57,7 +46,7 @@
 
 ## Проверка
 
-1. Авторизация через Supabase Auth (`/api/auth/login`, `/api/auth/register`, `/api/auth/logout`)
+1. Авторизация через Supabase Auth (`/api/auth/login`, `/api/auth/logout`); создание аккаунта — через центральный кабинет
 2. UUID пользователя из сессии (`/api/me`)
 3. Роль пользователя (`tutor_user_roles`)
 4. Профиль (`profiles`)

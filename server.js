@@ -262,23 +262,8 @@ route('POST', '/api/auth/login', async ({ req, res, body }) => {
   return { ...u, access_token: data.session.access_token };
 }, true);
 
-route('POST', '/api/auth/register', async ({ req, res, body }) => {
-  const email = String(body.email || '').trim().toLowerCase();
-  const full_name = String(body.full_name || '').trim();
-  if (!full_name) throw bad('Укажите имя');
-  const sb = sbFor(null);
-  const { data, error } = await sb.auth.signUp({ email, password: String(body.password || ''), options: { data: { full_name } } });
-  if (error || !data.user) throw bad(error?.message || 'Не удалось создать аккаунт', 400);
-  if (!data.session) throw bad('Не удалось создать сессию', 400);
-  const u = await currentUserFromToken(req, data.session.access_token);
-  // Создаём профиль, роль и маршрут от имени нового пользователя (он сам студент).
-  const sbUser = sbFor(data.session.access_token);
-  await insert(sbUser, 'profiles', { id: u.id, email, full_name, start_date: todayStr() });
-  await insert(sbUser, 'tutor_user_roles', { user_id: u.id, role: 'student', active: true });
-  await insert(sbUser, 'tutor_learning_routes', { student_id: u.id, title: 'Образовательный маршрут', created_at: new Date().toISOString() });
-  await log(sbUser, u.id, u.id, 'start', 'Начало работы в NMCHV Student');
-  res.setHeader('Set-Cookie', `sb-token=${data.session.access_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${14 * 86400}`);
-  return { ...u, access_token: data.session.access_token };
+route('POST', '/api/auth/register', async () => {
+  throw bad('Создайте аккаунт в центральном кабинете nmchv.', 403);
 }, true);
 
 route('POST', '/api/auth/logout', async ({ user, res }) => {
@@ -290,19 +275,16 @@ route('POST', '/api/auth/logout', async ({ user, res }) => {
   return { ok: true };
 });
 
-/* ── единый вход NMCHV (login.nmchv.ru) ── */
-// Общая авторизация NMCHV: после входа на login.nmchv.ru браузер перенаправляется
-// сюда с параметром ?token=<JWT>. Мы сохраняем токен в HttpOnly-cookie и возвращаем
-// пользователя в приложение.
-route('GET', '/api/auth/callback', async ({ req, res, url }) => {
-  const token = url.searchParams.get('token');
-  if (!token) throw bad('Токен сессии не передан', 400);
-  const user = await currentUserFromToken(req, token);
-  if (!user) throw bad('Недействительный токен сессии', 401);
-  res.setHeader('Set-Cookie', `sb-token=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${14 * 86400}`);
-  const redirect = url.searchParams.get('redirect') || '/';
-  res.writeHead(302, { Location: redirect, 'Cache-Control': 'no-store' });
-  res.end();
+/* ── Legacy callback ──
+   Статический клиент использует Edge Function nmchv-sso. Не принимать bearer
+   токены из query-параметров и не использовать этот устаревший callback.
+*/
+route('GET', '/api/auth/callback', async ({ res }) => {
+  res.writeHead(501, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify({ error: 'NMCHV SSO exchange is not configured' }));
 });
 
 async function currentUserFromToken(req, token) {

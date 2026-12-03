@@ -29,7 +29,7 @@ export function seedIfEmpty() {
   }
   if (!q.get('SELECT 1 x FROM tools')) {
     ins('tools', {
-      title: 'Геотренажёр', icon: 'target', url: 'https://geotrainer.nmchv.ru', category: 'Тренажёры', status: 'Доступно', position: 0,
+      title: 'Геотренажёр', icon: 'target', url: 'https://www.geotrainer.nmchv.ru', category: 'Тренажёры', status: 'Доступно', position: 0,
       description: 'Интерактивная платформа для изучения географической номенклатуры, стран, столиц и других географических знаний.',
     });
   }

@@ -14,6 +14,24 @@ export const href = (view) => (S.sid ? `#/student/${S.sid}/${view}` : `#/${view}
 
 const sidFilter = (extra = {}) => (S.sid ? { student_id: S.sid, ...extra } : extra);
 
+function normalizeProfile(profile) {
+  if (!profile) return null;
+  const directions = Array.isArray(profile.directions)
+    ? profile.directions
+    : JSON.parse(profile.directions || '[]');
+  return {
+    ...profile,
+    email: profile.email || '',
+    full_name: profile.full_name || profile.display_name || profile.username || '',
+    photo_url: profile.photo_url || profile.avatar_url || null,
+    bio: profile.bio || '',
+    main_goal: profile.main_goal || '',
+    directions,
+    status: profile.status || 'Активно занимается',
+    notify_freq: profile.notify_freq || 'all'
+  };
+}
+
 async function sel(table, filters = {}, opts = {}) {
   let q = sb.from(table).select(opts.columns || '*', { count: opts.count ? 'exact' : 'estimated' });
   for (const [key, value] of Object.entries(filters)) {
@@ -24,9 +42,10 @@ async function sel(table, filters = {}, opts = {}) {
   if (opts.order) q = q.order(opts.order, { ascending: opts.asc !== false, nullsFirst: false });
   if (opts.limit) q = q.limit(opts.limit);
   if (opts.single) q = q.single();
-  const { data, error } = await q;
+  const { data, error, count } = await q;
   if (error) throw new Error(error.message || 'Ошибка базы данных');
-  return opts.count ? { rows: data || [], count } : (opts.single ? (data || null) : (data || []));
+  const rows = table === 'profiles' ? (data || []).map(normalizeProfile) : (data || []);
+  return opts.count ? { rows, count } : (opts.single ? (rows[0] || null) : rows);
 }
 
 async function getOne(table, filters) { return sel(table, filters, { single: true }); }
@@ -71,20 +90,7 @@ export async function api(path, { method = 'GET', body } = {}) {
     const meData = await getMe();
     return { ...meData, access_token: data.session.access_token };
   }
-  if (p === 'auth/register') {
-    const email = String(body.email || '').trim().toLowerCase();
-    const full_name = String(body.full_name || '').trim();
-    if (!full_name) throw new Error('Укажите имя');
-    const { data, error } = await sb.auth.signUp({ email, password: String(body.password || ''), options: { data: { full_name } } });
-    if (error || !data.user) throw new Error(error?.message || 'Не удалось создать аккаунт');
-    if (!data.session) throw new Error('Не удалось создать сессию');
-    const sbUser = sb;
-    await insertRow('profiles', { id: data.user.id, email, full_name, start_date: todayStr() });
-    await insertRow('tutor_user_roles', { user_id: data.user.id, role: 'student', active: true });
-    await insertRow('tutor_learning_routes', { student_id: data.user.id, title: 'Образовательный маршрут', created_at: new Date().toISOString() });
-    const meData = await getMe();
-    return { ...meData, access_token: data.session.access_token };
-  }
+  if (p === 'auth/register') throw new Error('Создайте аккаунт в центральном кабинете nmchv.');
   if (p === 'auth/logout') {
     await sb.auth.signOut();
     return { ok: true };
@@ -98,6 +104,51 @@ export async function api(path, { method = 'GET', body } = {}) {
   const role = roleRow ? roleRow.role : 'student';
   const meUser = { id: user.id, email: user.email || '', role, token: session.session.access_token };
 
+  if (p === 'me' && method === 'PATCH') {
+    const patch = {};
+    if (body.full_name !== undefined) {
+      if (typeof body.full_name !== 'string' || !body.full_name.trim() || body.full_name.trim().length > 100) {
+        throw new Error('Имя должно содержать от 1 до 100 символов.');
+      }
+      patch.display_name = body.full_name.trim();
+    }
+    if (body.photo_url !== undefined) {
+      if (typeof body.photo_url !== 'string' || body.photo_url.length > 500) throw new Error('Некорректная ссылка на фотографию.');
+      const photoUrl = body.photo_url.trim();
+      if (photoUrl) {
+        let parsed;
+        try { parsed = new URL(photoUrl); } catch { throw new Error('Некорректная ссылка на фотографию.'); }
+        if (parsed.protocol !== 'https:') throw new Error('Ссылка на фотографию должна использовать HTTPS.');
+      }
+      patch.avatar_url = photoUrl || null;
+    }
+    if (body.bio !== undefined) {
+      if (typeof body.bio !== 'string' || body.bio.length > 800) throw new Error('Краткая информация не должна превышать 800 символов.');
+      patch.bio = body.bio;
+    }
+    if (body.main_goal !== undefined) {
+      if (typeof body.main_goal !== 'string' || body.main_goal.length > 300) throw new Error('Цель должна содержать не более 300 символов.');
+      patch.main_goal = body.main_goal.trim();
+    }
+    if (body.directions !== undefined) {
+      if (!Array.isArray(body.directions) || body.directions.length > 12 || body.directions.some((item) => typeof item !== 'string' || item.length > 80)) {
+        throw new Error('Проверьте список направлений развития.');
+      }
+      patch.directions = body.directions.map((item) => item.trim()).filter(Boolean);
+    }
+    if (body.status !== undefined) {
+      if (typeof body.status !== 'string' || body.status.length > 80) throw new Error('Статус не должен превышать 80 символов.');
+      patch.status = body.status.trim();
+    }
+    if (body.notify_freq !== undefined) {
+      if (!['all', 'important', 'minimal'].includes(body.notify_freq)) throw new Error('Некорректная частота уведомлений.');
+      patch.notify_freq = body.notify_freq;
+    }
+    if (!Object.keys(patch).length) throw new Error('Нет данных для обновления.');
+    const { data, error } = await sb.from('profiles').update(patch).eq('id', user.id).select('*').single();
+    if (error) throw new Error(error.message || 'Не удалось сохранить профиль.');
+    return { id: user.id, email: user.email || '', role, profile: normalizeProfile(data) };
+  }
   if (p === 'me') return getMe(meUser);
   if (p === 'me/password') {
     const { error } = await sb.auth.updateUser({ password: body.next });
@@ -257,8 +308,7 @@ async function getMe(u = null) {
   const user = u || (await currentUser());
   if (!user) throw new Error('Требуется вход');
   const p = await getOne('profiles', { id: user.id });
-  const profile = p ? { ...p, directions: JSON.parse(p.directions || '[]') } : null;
-  return { id: user.id, email: user.email, role: user.role, profile };
+  return { id: user.id, email: user.email, role: user.role, profile: p };
 }
 
 async function currentUser() {
@@ -279,7 +329,7 @@ async function getDashboard(u, sid) {
     sel('tutor_educational_goals', sidFilter({ student_id: targetSid }), { order: 'id' }),
     sel('tutor_events', sidFilter({ student_id: targetSid }), { order: 'starts_at' }),
   ]);
-  const profile = p ? { ...p, directions: JSON.parse(p.directions || '[]') } : null;
+  const profile = p;
   const r = computeRoute(stages, milestones, tasks);
   const gProg = goalProgress(goals, stages, tasks);
   const T = todayStr();

@@ -146,7 +146,6 @@ document.addEventListener('keydown', (e) => {
 /* ───── вход и регистрация (Supabase Auth на стороне клиента) ───── */
 async function renderAuth() {
   shellFor = null;
-  let mode = 'login';
   const art = `<svg viewBox="0 0 600 800" preserveAspectRatio="xMidYMid slice" fill="none" aria-hidden="true"><defs><linearGradient id="ag" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#5b8def" stop-opacity="0"/><stop offset="1" stop-color="#5b8def" stop-opacity=".9"/></linearGradient><radialGradient id="an"><stop offset="0" stop-color="#5b8def" stop-opacity=".45"/><stop offset="1" stop-color="#5b8def" stop-opacity="0"/></radialGradient></defs>
     <g stroke="#171b23"><path d="M100 0v800M220 0v800M340 0v800M460 0v800M580 0v800M0 160h600M0 320h600M0 480h600M0 640h600"/></g>
     <path d="M-20 720 C120 720 140 600 250 590 S380 450 430 400 S520 250 640 200" stroke="url(#ag)" stroke-width="2"/>
@@ -154,31 +153,21 @@ async function renderAuth() {
   const draw = () => {
     app.innerHTML = `<div class="auth"><div class="auth-art">${art}<div class="brand" style="font-size:1.1rem">NMCHV<small>Student</small></div>
       <div><div class="eyebrow">Образовательный маршрут</div><h1>Где я сейчас, куда иду и что делать дальше</h1><p class="muted" style="max-width:440px">Личное пространство для долгосрочного образовательного развития вместе с тьютором: цели, этапы, задачи и прогресс в одной картине.</p></div><div class="xs muted">Экосистема NMCHV</div></div>
-      <div class="auth-form"><div class="auth-box"><h2 style="font-size:1.5rem;margin-bottom:6px">${mode === 'login' ? 'Вход в кабинет' : 'Регистрация'}</h2><p class="muted small" style="margin-bottom:22px">${mode === 'login' ? 'Введите email и пароль.' : 'Создайте личный кабинет ученика.'}</p>
-      <form id="auth-form">${mode === 'reg' ? '<div class="field"><label>Имя и фамилия</label><input name="full_name" required maxlength="100" autocomplete="name"></div>' : ''}
+      <div class="auth-form"><div class="auth-box"><h2 style="font-size:1.5rem;margin-bottom:6px">Вход в кабинет</h2><p class="muted small" style="margin-bottom:22px">Войдите через единый аккаунт экосистемы NMCHV.</p>
+      <form id="auth-form">
         <div class="field"><label>Email</label><input name="email" type="email" required autocomplete="username"></div>
-        <div class="field"><label>Пароль${mode === 'reg' ? ' (от 8 символов)' : ''}</label><input name="password" type="password" required minlength="${mode === 'reg' ? 8 : 1}" autocomplete="${mode === 'reg' ? 'new-password' : 'current-password'}"></div>
-        <p class="err" hidden></p><button class="btn primary block" type="submit">${mode === 'login' ? 'Войти' : 'Создать кабинет'}</button></form>
-      <p class="small muted" style="margin-top:16px">${mode === 'login' ? 'Нет аккаунта? <button class="link-btn" id="sw">Зарегистрироваться</button>' : 'Уже есть аккаунт? <button class="link-btn" id="sw">Войти</button>'}</p>
-      <p class="small muted" style="margin-top:12px;text-align:center"><button class="btn block" style="background:transparent;border:1px solid var(--color-border);color:var(--color-text-primary)" onclick="location.href='https://www.login.nmchv.ru/login?redirect='+encodeURIComponent(location.origin+'/auth/callback?redirect='+encodeURIComponent(location.pathname+location.search+location.hash))">Войти через login.nmchv.ru</button></p>
+        <div class="field"><label>Пароль</label><input name="password" type="password" required autocomplete="current-password"></div>
+        <p class="err" hidden></p><button class="btn primary block" type="submit">Войти</button></form>
+      <button class="btn block" type="button" data-nmchv-sso style="margin-top:12px;background:transparent;border:1px solid var(--color-border);color:var(--color-text-primary)">Войти через аккаунт NMCHV</button>
+      <p class="small muted" style="margin-top:16px;text-align:center">Нет аккаунта? <a href="https://www.login.nmchv.ru/#profile">Создайте его в nmchv account</a></p>
       <div style="margin-top:24px;text-align:right;font-size:0.8rem;color:var(--color-text-muted)">© 2026 NMCHV</div>
       </div></div></div>`;
-    $('#sw').onclick = () => { mode = mode === 'login' ? 'reg' : 'login'; draw(); };
     $('#auth-form').onsubmit = async (e) => {
       e.preventDefault(); const f = e.target, err = $('.err', f); err.hidden = true;
-      const body = { email: f.email.value, password: f.password.value }; if (f.full_name) body.full_name = f.full_name.value;
+      const body = { email: f.email.value, password: f.password.value };
       try {
-        if (mode === 'login') {
-          const { data, error } = await sb.auth.signInWithPassword({ email: body.email, password: body.password });
-          if (error || !data.user) throw new Error('Неверный email или пароль');
-        } else {
-          const { data, error } = await sb.auth.signUp({ email: body.email, password: body.password, options: { data: { full_name: body.full_name } } });
-          if (error || !data.user) throw new Error(error?.message || 'Не удалось создать аккаунт');
-          if (!data.session) throw new Error('Не удалось создать сессию');
-          await insertRow('profiles', { id: data.user.id, email: body.email, full_name: body.full_name, start_date: todayStr() });
-          await insertRow('tutor_user_roles', { user_id: data.user.id, role: 'student', active: true });
-          await insertRow('tutor_learning_routes', { student_id: data.user.id, title: 'Образовательный маршрут', created_at: new Date().toISOString() });
-        }
+        const { data, error } = await sb.auth.signInWithPassword({ email: body.email, password: body.password });
+        if (error || !data.user) throw new Error('Неверный email или пароль');
         S.me = await api('/api/me');
         location.hash = S.me.role === 'student' ? '#/home' : '#/students';
         shellFor = null; render();
@@ -190,15 +179,7 @@ async function renderAuth() {
 }
 
 /* ───── инициализация с отслеживанием сессии Supabase ───── */
-// Возврат с www.login.nmchv.ru: токены приходят в query-параметрах
-try {
-  const q = new URLSearchParams(location.search);
-  const at = q.get('access_token'), rt = q.get('refresh_token');
-  if (at && rt) {
-    await sb.auth.setSession({ access_token: at, refresh_token: rt });
-    history.replaceState(null, '', location.pathname + location.hash);
-  }
-} catch {}
+// Долгосрочные токены не принимаются из query-параметров.
 
 
 (async function init() {
