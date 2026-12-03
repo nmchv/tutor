@@ -105,6 +105,15 @@ function extractToken(req) {
   return m ? m[1] : null;
 }
 
+async function requireTutorServiceAccess(token) {
+  const { data, error } = await sbFor(token).rpc('cc_maintenance_gate', { p_slug: 'tutor' });
+  if (error) {
+    console.error('Не удалось проверить доступ к Tutor:', error.message);
+    throw bad('Не удалось проверить доступ к сервису', 503);
+  }
+  if (data !== true) throw bad('Доступ к сервису не открыт для вашей роли', 403);
+}
+
 // Возвращает текущего пользователя из подтверждённой сессии Supabase Auth (JWT).
 // Подгружает роль из tutor_user_roles.
 async function currentUser(req) {
@@ -1174,6 +1183,7 @@ const server = http.createServer(async (req, res) => {
       if (m !== 'GET' && m !== 'HEAD' && req.headers['x-requested-with'] !== 'nmchv') throw bad('Запрос отклонён', 403);
       const user = await currentUser(req);
       if (!found.pub && !user) throw bad('Требуется вход', 401);
+      if (user && url.pathname !== '/api/auth/logout') await requireTutorServiceAccess(user.token);
       const body = m === 'GET' || m === 'DELETE' ? {} : await readBody(req);
       const out = await found.fn({ req, res, user, url, params, body });
       return send(res, 200, out ?? { ok: true }, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
