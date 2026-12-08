@@ -41,14 +41,18 @@ async function sel(table, filters = {}, opts = {}) {
   }
   if (opts.order) q = q.order(opts.order, { ascending: opts.asc !== false, nullsFirst: false });
   if (opts.limit) q = q.limit(opts.limit);
-  if (opts.single) q = q.single();
+  if (opts.single) q = q.limit(1);
   const { data, error, count } = await q;
   if (error) throw new Error(error.message || 'Ошибка базы данных');
   const rows = table === 'profiles' ? (data || []).map(normalizeProfile) : (data || []);
+  // opts.single: вернуть первую строку или null (раньше .single() ломал разбор ответа)
   return opts.count ? { rows, count } : (opts.single ? (rows[0] || null) : rows);
 }
 
 async function getOne(table, filters) { return sel(table, filters, { single: true }); }
+/* пустые строки из форм не годятся для колонок date / bigint / uuid */
+const clean = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v === '' && /(_date|_id|_at|^url|^link)$/.test(k) ? null : v]));
+
 async function insertRow(table, data) {
   const { data: inserted, error } = await sb.from(table).insert(data).select().single();
   if (error) throw new Error(error.message || 'Ошибка вставки');
@@ -79,7 +83,7 @@ async function deleteWhere(table, filters) {
 /* ───── Unified api() dispatcher — заменяет вызовы /api/* на прямые Supabase-запросы ───── */
 
 export async function api(path, { method = 'GET', body } = {}) {
-  const p = path.replace(/^\//, '').replace(/\?.*$/, '');
+  const p = path.replace(/^\/?(api\/)?/, '').replace(/\?.*$/, '');
   const qs = new URLSearchParams(path.split('?')[1] || '');
   const sid = S.sid || null;
 
@@ -100,8 +104,7 @@ export async function api(path, { method = 'GET', body } = {}) {
   const { data: session } = await sb.auth.getSession();
   if (!session?.session) throw new Error('Требуется вход', { cause: { status: 401 } });
   const user = session.session.user;
-  const roleRow = await getOne('tutor_user_roles', { user_id: user.id });
-  const role = roleRow ? roleRow.role : 'student';
+  const role = await myRole();
   const meUser = { id: user.id, email: user.email || '', role, token: session.session.access_token };
 
   if (p === 'me' && method === 'PATCH') {
@@ -195,8 +198,8 @@ export async function api(path, { method = 'GET', body } = {}) {
     return getTasks(meUser, sid);
   }
   const mTask = p.match(/^tasks\/(\d+)$/);
-  if (mTask && p.endsWith('/comments') && method === 'GET') return getTaskComments(meUser, +mTask[1]);
   const mTaskComment = p.match(/^tasks\/(\d+)\/comments$/);
+  if (mTaskComment && method === 'GET') return getTaskComments(meUser, +mTaskComment[1]);
   if (mTaskComment && method === 'POST') return createTaskComment(meUser, +mTaskComment[1], body);
   if (mTask && method === 'PATCH') return updateTask(meUser, +mTask[1], body);
   if (mTask && method === 'DELETE') return deleteTask(meUser, +mTask[1]);
@@ -304,19 +307,25 @@ export async function api(path, { method = 'GET', body } = {}) {
 
 /* ───── Endpoint handlers ───── */
 
+/* 'admin' | 'tutor' | 'student' — вычисляется в базе (tutor_my_role) */
+async function myRole() {
+  const { data, error } = await sb.rpc('tutor_my_role');
+  if (error) throw new Error('Не выполнена SQL-миграция: ' + error.message);
+  return data || 'student';
+}
+
 async function getMe(u = null) {
   const user = u || (await currentUser());
   if (!user) throw new Error('Требуется вход');
   const p = await getOne('profiles', { id: user.id });
-  return { id: user.id, email: user.email, role: user.role, profile: p };
+  return { id: user.id, email: user.email, role: user.role, profile: p || normalizeProfile({ id: user.id, email: user.email }) };
 }
 
 async function currentUser() {
   const { data: session } = await sb.auth.getSession();
   if (!session?.session) return null;
   const user = session.session.user;
-  const row = await getOne('tutor_user_roles', { user_id: user.id });
-  return { id: user.id, email: user.email || '', role: row ? row.role : 'student', token: session.session.access_token };
+  return { id: user.id, email: user.email || '', role: await myRole(), token: session.session.access_token };
 }
 
 async function getDashboard(u, sid) {
@@ -344,16 +353,16 @@ async function getDashboard(u, sid) {
     ...upcomingMile.filter((m) => !stageIdsWithDoneMs.has(m.id)).map((m) => ({ kind: 'checkpoint', title: m.title, at: m.due_date, note: '' })),
     ...openTasks.filter((t) => t.due_date && t.due_date >= T && ['Высокий', 'Критический'].includes(t.priority)).map((t) => ({ kind: 'deadline', title: t.title, at: t.due_date, note: 'Дедлайн задачи' })),
   ].sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(0, 7);
-  const activity = await sel('tutor_activity_logs', sidFilter({ student_id: targetSid }), { order: 'created_at,id', limit: 8 });
+  const activity = await sel('tutor_activity_logs', sidFilter({ student_id: targetSid }), { order: 'created_at', asc: false, limit: 8 });
   const activityWithActor = await Promise.all(activity.map(async (a) => {
     const actor = a.actor_id ? await getOne('profiles', { id: a.actor_id }) : null;
     return { ...a, actor: actor ? actor.full_name : '' };
   }));
-  const comment = await getOne('tutor_activity_logs', sidFilter({ student_id: targetSid, kind: 'tutor_comment' }));
+  const comment = await (await sel('tutor_activity_logs', { student_id: targetSid, kind: 'tutor_comment' }, { order: 'created_at', asc: false, limit: 1 }))[0];
   const commentRow = comment ? { ...comment, actor: comment.actor_id ? (await getOne('profiles', { id: comment.actor_id }))?.full_name || '' : '' } : null;
   const overdue = tasks.filter((t) => t.status !== 'Выполнено' && t.due_date && t.due_date < T).length;
   return {
-    profile: { ...profile, directions: JSON.parse(profile?.directions || '[]') },
+    profile: { ...profile, directions: (profile?.directions || []) },
     overall: r.overall, doneStages: r.doneStages, totalStages: r.totalStages, tasksDone: r.tasksDone, tasksTotal: r.tasksTotal,
     activeGoals: gProg.filter((g) => g.status === 'Активна').length,
     days: profile?.start_date ? Math.max(0, Math.floor((Date.parse(T) - Date.parse(profile.start_date)) / 864e5)) : 0,
@@ -385,12 +394,12 @@ async function getRoute(u, sid) {
 async function createStage(u, sid, body) {
   if (u.role !== 'tutor' && u.role !== 'admin') throw new Error('Недостаточно прав', { cause: { status: 403 } });
   const targetSid = u.role === 'student' ? u.id : sid || u.id;
+  let rt = await getOne('tutor_learning_routes', { student_id: targetSid });
+  if (!rt) rt = await insertRow('tutor_learning_routes', { student_id: targetSid });
   const { data, error } = await sb.from('tutor_route_stages').insert({
-    ...body, weight: body.weight || 1, priority: body.priority || 'Обычный', student_id: targetSid, position: 0,
+    ...clean(body), route_id: rt.id, weight: body.weight || 1, priority: body.priority || 'Обычный', student_id: targetSid, position: 0,
   }).select().single();
   if (error) throw new Error(error.message);
-  const rt = await getOne('tutor_learning_routes', { student_id: targetSid });
-  if (rt) await sb.from('tutor_route_stages').update({ route_id: rt.id }).eq('id', data.id);
   await insertRow('tutor_activity_logs', { student_id: targetSid, actor_id: u.id, kind: 'route', text: `Добавлен этап «${body.title}»`, created_at: new Date().toISOString() });
   return { id: data.id };
 }
@@ -403,7 +412,7 @@ async function updateStage(u, id, body) {
     const link = await getOne('tutor_students', { tutor_id: u.id, student_id: s.student_id });
     if (!link) throw new Error('Нет доступа', { cause: { status: 403 } });
   }
-  const { error } = await sb.from('tutor_route_stages').update(body).eq('id', id);
+  const { error } = await sb.from('tutor_route_stages').update(clean(body)).eq('id', id);
   if (error) throw new Error(error.message);
   return { ok: true };
 }
@@ -441,7 +450,7 @@ async function createMilestone(u, stageId, body) {
   if (!s) throw new Error('Этап не найден', { cause: { status: 404 } });
   const allMs = await sel('tutor_milestones', { stage_id: stageId }, { order: 'position,id' });
   const { data, error } = await sb.from('tutor_milestones').insert({
-    ...body, done: body.done || false, done_at: body.done ? new Date().toISOString() : null, stage_id: stageId, student_id: s.student_id, position: allMs.length,
+    ...clean(body), done: body.done || false, done_at: body.done ? new Date().toISOString() : null, stage_id: stageId, student_id: s.student_id, position: allMs.length,
   }).select().single();
   if (error) throw new Error(error.message);
   return { id: data.id };
@@ -453,7 +462,7 @@ async function updateMilestone(u, id, body) {
   if (!m) throw new Error('Не найдено', { cause: { status: 404 } });
   const data = { ...body };
   if (body.done !== undefined) data.done_at = body.done ? new Date().toISOString() : null;
-  const { error } = await sb.from('tutor_milestones').update(data).eq('id', id);
+  const { error } = await sb.from('tutor_milestones').update(clean(data)).eq('id', id);
   if (error) throw new Error(error.message);
   return { ok: true };
 }
@@ -481,7 +490,7 @@ async function createGoal(u, sid, body) {
   const targetSid = u.role === 'student' ? u.id : sid || u.id;
   const crit = Array.isArray(body.criteria) ? JSON.stringify(body.criteria.map((c) => ({ text: String(c.text || '').trim().slice(0, 200), done: !!c.done })).filter((c) => c.text)) : '[]';
   const { data, error } = await sb.from('tutor_educational_goals').insert({
-    ...body, student_id: targetSid, set_date: body.set_date || todayStr(), priority: body.priority || 'Обычный', status: body.status || 'Активна',
+    ...clean(body), student_id: targetSid, set_date: body.set_date || todayStr(), priority: body.priority || 'Обычный', status: body.status || 'Активна',
     criteria: crit, created_by: u.id, created_at: new Date().toISOString(),
   }).select().single();
   if (error) throw new Error(error.message);
@@ -498,7 +507,7 @@ async function updateGoal(u, id, body) {
   if (u.role !== 'tutor' && u.role !== 'admin') {
     for (const k of Object.keys(data)) if (k !== 'criteria') delete data[k];
   }
-  const { error } = await sb.from('tutor_educational_goals').update(data).eq('id', id);
+  const { error } = await sb.from('tutor_educational_goals').update(clean(data)).eq('id', id);
   if (error) throw new Error(error.message);
   return { ok: true };
 }
@@ -528,7 +537,7 @@ async function getTasks(u, sid) {
     const comments = await sel('tutor_task_comments', { task_id: t.id });
     return { ...t, stage_title: s ? s.title : null, goal_title: g ? g.title : null, milestone_title: m ? m.title : null, comments: comments.length };
   }));
-  return { tasks: enriched, directions: JSON.parse(profile?.directions || '[]'), stages, milestones: ms, goals, today: todayStr() };
+  return { tasks: enriched, directions: (profile?.directions || []), stages, milestones: ms, goals, today: todayStr() };
 }
 
 async function createTask(u, sid, body) {
@@ -543,7 +552,7 @@ async function createTask(u, sid, body) {
   const source = staff ? 'tutor' : 'personal';
   const st = d.status || 'Не начато';
   const { data, error } = await sb.from('tutor_tasks').insert({
-    ...d, student_id: targetSid, priority: d.priority || 'Обычный', status: st, type: d.type || 'Самостоятельная работа', source,
+    ...clean(d), student_id: targetSid, priority: d.priority || 'Обычный', status: st, type: d.type || 'Самостоятельная работа', source,
     completed_at: st === 'Выполнено' ? new Date().toISOString() : null, created_by: u.id, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
   }).select().single();
   if (error) throw new Error(error.message);
@@ -553,7 +562,7 @@ async function createTask(u, sid, body) {
 async function getTaskComments(u, taskId) {
   const t = await getOne('tutor_tasks', { id: taskId });
   if (!t) throw new Error('Не найдено', { cause: { status: 404 } });
-  const rows = await sel('tutor_task_comments', { task_id }, { order: 'id' });
+  const rows = await sel('tutor_task_comments', { task_id: taskId }, { order: 'id' });
   return Promise.all(rows.map(async (c) => {
     const prof = await getOne('profiles', { id: c.author_id });
     return { ...c, author: prof ? prof.full_name : '' };
@@ -564,7 +573,7 @@ async function createTaskComment(u, taskId, body) {
   const t = await getOne('tutor_tasks', { id: taskId });
   if (!t) throw new Error('Не найдено', { cause: { status: 404 } });
   const { data, error } = await sb.from('tutor_task_comments').insert({
-    task_id, student_id: t.student_id, author_id: u.id, body: body.body, created_at: new Date().toISOString(),
+    task_id: taskId, student_id: t.student_id, author_id: u.id, body: body.body, created_at: new Date().toISOString(),
   }).select().single();
   if (error) throw new Error(error.message);
   return { id: data.id };
@@ -588,7 +597,7 @@ async function updateTask(u, id, body) {
     else if (t.status === 'Выполнено') d.completed_at = null;
   }
   d.updated_at = new Date().toISOString();
-  const { error } = await sb.from('tutor_tasks').update(d).eq('id', id);
+  const { error } = await sb.from('tutor_tasks').update(clean(d)).eq('id', id);
   if (error) throw new Error(error.message);
   return { ok: true, status: d.status || t.status };
 }
@@ -637,7 +646,7 @@ async function getEvents(u, sid) {
 async function createEvent(u, sid, body) {
   if (u.role !== 'tutor' && u.role !== 'admin') throw new Error('Недостаточно прав', { cause: { status: 403 } });
   const targetSid = u.role === 'student' ? u.id : sid || u.id;
-  const { data, error } = await sb.from('tutor_events').insert({ ...body, kind: body.kind || 'session', student_id: targetSid, created_by: u.id }).select().single();
+  const { data, error } = await sb.from('tutor_events').insert({ ...clean(body), kind: body.kind || 'session', student_id: targetSid, created_by: u.id }).select().single();
   if (error) throw new Error(error.message);
   return { id: data.id };
 }
@@ -653,7 +662,7 @@ async function deleteEvent(u, id) {
 async function getResources(u, sid) {
   const targetSid = u.role === 'student' ? u.id : sid || u.id;
   const [items, stages, categories] = await Promise.all([
-    sel('tutor_resources', sidFilter({ owner_student_id: targetSid }), { order: 'favorite,id' }),
+    sel('tutor_resources', { owner_student_id: targetSid }, { order: 'favorite,id' }),
     sel('tutor_route_stages', sidFilter({ student_id: targetSid }), { order: 'position' }),
     sel('tutor_resource_categories', {}, { order: 'position' }),
   ]);
@@ -668,7 +677,7 @@ async function createResource(u, sid, body) {
   const d = { ...body };
   if (!staff) delete d.tutor_note;
   const { data, error } = await sb.from('tutor_resources').insert({
-    ...d, status: d.status || 'К изучению', favorite: d.favorite || false, owner_student_id: targetSid,
+    ...clean(d), status: d.status || 'К изучению', favorite: d.favorite || false, owner_student_id: targetSid,
     tutor_id: staff ? u.id : null, added_by_self: staff ? false : true, created_at: new Date().toISOString(),
   }).select().single();
   if (error) throw new Error(error.message);
@@ -683,7 +692,7 @@ async function updateResource(u, id, body) {
     if (r.added_by_self) delete d.tutor_note;
     else d = Object.fromEntries(Object.entries(d).filter(([k]) => ['status', 'favorite'].includes(k)));
   }
-  const { error } = await sb.from('tutor_resources').update(d).eq('id', id);
+  const { error } = await sb.from('tutor_resources').update(clean(d)).eq('id', id);
   if (error) throw new Error(error.message);
   return { ok: true };
 }
@@ -721,7 +730,7 @@ async function assignResource(u, body) {
   if (u.role !== 'tutor' && u.role !== 'admin') throw new Error('Недостаточно прав', { cause: { status: 403 } });
   const r = await getOne('tutor_resources', { id: Number(body.resource_id), owner_student_id: null, tutor_id: u.id });
   if (!r) throw new Error('Материал не найден', { cause: { status: 404 } });
-  const ids = Array.isArray(body.student_ids) ? body.student_ids.map(Number).filter(Boolean).slice(0, 100) : [];
+  const ids = Array.isArray(body.student_ids) ? body.student_ids.map(String).filter(Boolean).slice(0, 100) : [];
   if (!ids.length) throw new Error('Выберите учеников');
   let n = 0;
   for (const sid of ids) {
@@ -816,6 +825,7 @@ async function getAnalytics(u, sid) {
   const dday = (t) => String(t.completed_at).slice(0, 10);
   const monday = (ds) => { const d = new Date(ds + 'T00:00:00Z'); const w = (d.getUTCDay() + 6) % 7; d.setUTCDate(d.getUTCDate() - w); return d.toISOString().slice(0, 10); };
   const addDays = (ds, n) => { const d = new Date(ds + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+  const [allStages, allMilestones] = await Promise.all([stagesForRoute(targetSid), sel('tutor_milestones', { student_id: targetSid }, { order: 'position,id' })]);
   const wk0 = monday(T);
   const weeks = [];
   for (let i = 11; i >= 0; i--) {
@@ -823,7 +833,7 @@ async function getAnalytics(u, sid) {
     weeks.push({
       from, done: done.filter((t) => dday(t) >= from && dday(t) <= to).length,
       planned: tasks.filter((t) => t.due_date && t.due_date >= from && t.due_date <= to).length,
-      progress: computeRoute(stagesForRoute(targetSid), [], tasks, i === 0 ? T : to).overall,
+      progress: computeRoute(allStages, allMilestones, tasks, i === 0 ? T : to).overall,
     });
   }
   const months = [];
@@ -833,7 +843,7 @@ async function getAnalytics(u, sid) {
     months.push({ key, done: done.filter((t) => dday(t).startsWith(key)).length });
   }
   const p = await getOne('profiles', { id: targetSid });
-  const dirNames = [...new Set([...JSON.parse(p?.directions || '[]'), ...tasks.map((t) => t.direction).filter(Boolean)])];
+  const dirNames = [...new Set([...(p?.directions || []), ...tasks.map((t) => t.direction).filter(Boolean)])];
   const directions = [];
   for (const name of dirNames) {
     const ts = tasks.filter((t) => t.direction === name);
@@ -865,11 +875,16 @@ async function getReport(u, sid, qs) {
   const targetSid = u.role === 'student' ? u.id : sid || u.id;
   const from = qs.get('from'); const to = qs.get('to');
   if (!from || !to) throw new Error('Не указан период');
+  const [allStages, allMs, allTasks] = await Promise.all([
+    sel('tutor_route_stages', { student_id: targetSid }, { order: 'position' }),
+    sel('tutor_milestones', { student_id: targetSid }, { order: 'position,id' }),
+    sel('tutor_tasks', { student_id: targetSid }),
+  ]);
   const [p, tasks, r0, r1, records, goalsLogs, commentsLogs, routeLogs] = await Promise.all([
     getOne('profiles', { id: targetSid }),
-    sel('tutor_tasks', sidFilter({ student_id: targetSid })),
-    computeRoute(await sel('tutor_route_stages', sidFilter({ student_id: targetSid }), { order: 'position' }), await sel('tutor_milestones', sidFilter({ student_id: targetSid }), { order: 'position,id' }), tasks, addDaysForReport(from, -1)),
-    computeRoute(await sel('tutor_route_stages', sidFilter({ student_id: targetSid }), { order: 'position' }), await sel('tutor_milestones', sidFilter({ student_id: targetSid }), { order: 'position,id' }), tasks, addDaysForReport(to, 0)),
+    allTasks,
+    computeRoute(allStages, allMs, allTasks, addDaysForReport(from, -1)),
+    computeRoute(allStages, allMs, allTasks, addDaysForReport(to, 0)),
     sel('tutor_progress_records', sidFilter({ student_id: targetSid }), { order: 'recorded_at' }),
     sel('tutor_activity_logs', sidFilter({ student_id: targetSid, kind: 'goal' }), { order: 'created_at' }),
     sel('tutor_activity_logs', sidFilter({ student_id: targetSid, kind: 'tutor_comment' }), { order: 'created_at' }),
@@ -908,16 +923,7 @@ async function getHistory(u, sid) {
 async function getNotifications(u) {
   const { data: session } = await sb.auth.getSession();
   const userId = session.session.user.id;
-  const T = todayStr(), soon = todayStr(2);
-  const tasks = await sel('tutor_tasks', { student_id: userId });
-  for (const t of tasks) {
-    if (t.status !== 'Выполнено' && t.status !== 'Отложено' && t.due_date && t.due_date >= T && t.due_date <= soon) {
-      const ref = `dl-${t.id}-${t.due_date}`;
-      const existing = await getOne('notifications', { user_id: userId, ref });
-      if (!existing) await insertRow('notifications', { user_id: userId, kind: 'deadline', title: 'Приближается дедлайн', body: `«${t.title}» · ${t.due_date}`, link: '#/tasks', ref, is_read: false, created_at: new Date().toISOString() });
-    }
-  }
-  const items = await sel('notifications', { user_id: userId }, { order: 'created_at,id', limit: 60 });
+  const items = await sel('notifications', { user_id: userId }, { order: 'created_at', asc: false, limit: 60 });
   const unreadRows = await sel('notifications', { user_id: userId, is_read: false });
   return { items, unread: unreadRows.length };
 }
@@ -959,13 +965,10 @@ async function deleteTool(u, id) {
 
 async function getTutorStudents(u) {
   if (u.role !== 'tutor' && u.role !== 'admin') throw new Error('Недостаточно прав', { cause: { status: 403 } });
-  let rows;
-  if (u.role === 'admin') {
-    rows = await sel('tutor_user_roles', { role: 'student', active: true });
-  } else {
-    const links = await sel('tutor_students', { tutor_id: u.id });
-    rows = links.map((l) => ({ user_id: l.student_id }));
-  }
+  const { data: chats, error } = await sb.rpc('tutor_chats');
+  if (error) throw new Error(error.message);
+  const mine = (chats || []).filter((c) => c.tutor_id === u.id);
+  const rows = mine.map((c) => ({ user_id: c.student_id, name: c.name }));
   const T = todayStr();
   const out = [];
   for (const row of rows) {
@@ -980,9 +983,9 @@ async function getTutorStudents(u) {
     const overdue = tasks.filter((t) => t.status !== 'Выполнено' && t.status !== 'Отложено' && t.due_date && t.due_date < T).length;
     const nextDeadlineRow = tasks.filter((t) => t.status !== 'Выполнено' && t.status !== 'Отложено' && t.due_date && t.due_date >= T).sort((a, b) => (a.due_date || '9').localeCompare(b.due_date || '9'))[0];
     out.push({
-      id, email: p?.email || '', name: p?.full_name, photo_url: p?.photo_url, main_goal: p?.main_goal, status: p?.status,
+      id, email: p?.email || '', name: p?.full_name || row.name, photo_url: p?.photo_url, main_goal: p?.main_goal, status: p?.status,
       stage: r.current?.title || (r.totalStages ? 'Все этапы завершены' : 'Маршрут не создан'), progress: r.overall,
-      active, review, overdue, nextDeadline: nextDeadlineRow ? nextDeadlineRow.due_date : null,
+      activeTasks, review, overdue, nextDeadline: nextDeadlineRow ? nextDeadlineRow.due_date : null,
       lastActivity: null,
     });
   }
@@ -996,60 +999,26 @@ async function unlinkStudent(u, sid) {
   return { ok: true };
 }
 
+const DB_ROLE = { student: 'student', tutor: 'teacher', admin: 'super_admin' };
+const rpc = async (name, args) => {
+  const { data, error } = await sb.rpc(name, args);
+  if (error) throw new Error(error.message);
+  return data;
+};
+
 async function getAdminUsers(u) {
   if (u.role !== 'admin') throw new Error('Только для администратора', { cause: { status: 403 } });
-  const users = await sel('tutor_user_roles', {}, { order: 'id' });
-  const links = await sel('tutor_students');
-  const out = [];
-  for (const ur of users) {
-    const id = ur.user_id;
-    const p = await getOne('profiles', { id });
-    out.push({
-      id, email: p?.email || '', role: ur.role, active: ur.active !== false,
-      created_at: ur.created_at, name: p?.full_name,
-      tutors: links.filter((l) => l.student_id === id).map((l) => l.tutor_id),
-      students: links.filter((l) => l.tutor_id === id).map((l) => l.student_id),
-    });
-  }
-  return { users: out };
+  return { users: (await rpc('tutor_admin_users')) || [] };
 }
 
 async function updateAdminUser(u, id, body) {
-  if (u.role !== 'admin') throw new Error('Только для администратора', { cause: { status: 403 } });
-  const roleRow = await getOne('tutor_user_roles', { user_id: id });
-  if (!roleRow) throw new Error('Не найдено', { cause: { status: 404 } });
-  if (id === u.id && (body.role && body.role !== 'admin' || body.active === false || body.active === 0)) throw new Error('Нельзя понизить или отключить себя');
-  if (body.role) {
-    if (!['student', 'tutor', 'admin'].includes(body.role)) throw new Error('Неверная роль');
-    await sb.from('tutor_user_roles').update({ role: body.role }).eq('user_id', id);
-    if (body.role === 'student') {
-      const hasRoute = await getOne('tutor_learning_routes', { student_id: id });
-      if (!hasRoute) await sb.from('tutor_learning_routes').insert({ student_id: id, created_at: new Date().toISOString() });
-    }
-  }
-  if (body.active !== undefined) {
-    await sb.from('tutor_user_roles').update({ active: body.active ? true : false }).eq('user_id', id);
-  }
-  if (body.password) {
-    const { error } = await sb.auth.admin.updateUserById(id, { password: body.password });
-    if (error) throw new Error(error.message);
-  }
+  if (!DB_ROLE[body.role]) throw new Error('Неверная роль');
+  await rpc('tutor_admin_set_role', { p_user: id, p_role: DB_ROLE[body.role] });
   return { ok: true };
 }
 
 async function adminLink(u, body) {
-  if (u.role !== 'admin') throw new Error('Только для администратора', { cause: { status: 403 } });
-  const tutorId = String(body.tutor_id);
-  const studentId = String(body.student_id);
-  const t = await getOne('tutor_user_roles', { user_id: tutorId });
-  const s = await getOne('tutor_user_roles', { user_id: studentId });
-  if (!t || (t.role !== 'tutor' && t.role !== 'admin')) throw new Error('Неверные пользователи');
-  if (!s || s.role !== 'student') throw new Error('Неверные пользователи');
-  if (body.unlink) await deleteWhere('tutor_students', { tutor_id: tutorId, student_id: studentId });
-  else {
-    const existing = await getOne('tutor_students', { tutor_id: tutorId, student_id: studentId });
-    if (!existing) await insertRow('tutor_students', { tutor_id: tutorId, student_id: studentId, created_at: new Date().toISOString() });
-  }
+  await rpc('tutor_admin_link', { p_tutor: String(body.tutor_id), p_student: String(body.student_id), p_linked: !body.unlink });
   return { ok: true };
 }
 
@@ -1231,7 +1200,7 @@ export function confirmBox(text, okLabel = 'Удалить') {
 
 export const empty = (text, ic = 'file') => `<div class="empty">${icon(ic, 34)}<div>${esc(text)}</div></div>`;
 export const nl2 = (s) => esc(s).replace(/\n/g, '<br>');
-export const linkTag = (u) => (u ? `<a class="small" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${icon('link', 14)} Открыть ресурс</a>` : '');
+export const linkTag = (u) => (/^https?:\/\//i.test(u || '') ? `<a class="small" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${icon('link', 14)} Открыть ресурс</a>` : '');
 
 let io;
 export function postRender(root = document) {

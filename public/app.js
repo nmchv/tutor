@@ -1,4 +1,4 @@
-import { $, $$, S, api, esc, icon, avatar, toast, postRender, empty, isStaff } from './lib.js';
+import { $, $$, S, api, esc, icon, avatar, toast, ago, postRender, empty, isStaff } from './lib.js';
 import { sb } from './config.js';
 import { insertRow, todayStr } from './lib.js';
 import * as Home from './v-home.js';
@@ -8,8 +8,10 @@ import * as Tasks from './v-tasks.js';
 import * as Prog from './v-progress.js';
 import * as Lib from './v-library.js';
 import * as People from './v-people.js';
+import * as Chat from './v-chat.js';
+import * as Tests from './v-tests.js';
 
-const ACTS = { ...Home.acts, ...Route.acts, ...Goals.acts, ...Tasks.acts, ...Prog.acts, ...Lib.acts, ...People.acts };
+const ACTS = { ...Home.acts, ...Route.acts, ...Goals.acts, ...Tasks.acts, ...Prog.acts, ...Lib.acts, ...People.acts, ...Tests.acts };
 const app = $('#app');
 let busy = 0;
 
@@ -17,27 +19,28 @@ let busy = 0;
 const STUDENT_VIEWS = {
   home: [Home.view, Home.mount], route: [Route.view, Route.mount], goals: [Goals.view], tasks: [Tasks.view],
   progress: [Prog.view, Prog.mount], library: [Lib.libraryView], reflection: [Prog.reflectionView, Prog.reflectionMount],
-  tools: [Lib.toolsView], report: [null],
+  tools: [Lib.toolsView], report: [null], tests: [Tests.view, Tests.mount],
 };
 function parse() {
   const [path, qs] = (location.hash.slice(1) || '/').split('?');
   const parts = path.split('/').filter(Boolean);
   const params = new URLSearchParams(qs || '');
-  if (parts[0] === 'student' && parts[1]) return { sid: parts[1], view: parts[2] || 'home', params };
-  return { sid: null, view: parts[0] || '', params };
+  if (parts[0] === 'student' && parts[1]) return { sid: parts[1], view: parts[2] || 'home', arg: parts[3] || null, params };
+  return { sid: null, view: parts[0] || '', arg: parts[1] || null, params };
 }
 
-const NAV = [['home', 'Главная', 'home'], ['route', 'Маршрут', 'route'], ['goals', 'Цели', 'goal'], ['tasks', 'Задачи', 'tasks'], ['progress', 'Прогресс', 'chart'], ['library', 'Библиотека', 'book']];
-const hrefFor = (v) => (S.sid ? `#/student/${S.sid}/${v}` : `#/${v}`);
+const NAV = [['home', 'Главная', 'home'], ['route', 'Маршрут', 'route'], ['goals', 'Цели', 'goal'], ['tasks', 'Задачи', 'tasks'], ['progress', 'Прогресс', 'chart'], ['library', 'Библиотека', 'book'], ['tests', 'Тесты', 'file'], ['chat', 'Сообщения', 'msg']];
+const hrefFor = (v) => (S.sid && v !== 'chat' ? `#/student/${S.sid}/${v}` : `#/${v}`);
 
 function shell() {
   const me = S.me, p = me.profile, staff = isStaff();
   const cur = parse();
   const nav = staff && !S.sid
-    ? [['students', 'Ученики', 'users'], ['shared-library', 'Библиотека', 'book'], ['tools', 'Инструменты', 'tool'], ...(me.role === 'admin' ? [['admin', 'Пользователи', 'shield']] : [])]
+    ? [['students', 'Ученики', 'users'], ['chat', 'Сообщения', 'msg'], ['shared-library', 'Библиотека', 'book'], ['tools', 'Инструменты', 'tool'], ...(me.role === 'admin' ? [['admin', 'Пользователи', 'shield']] : [])]
     : NAV;
-  const link = (v, t) => `<a href="${staff && !S.sid ? '#/' + v : hrefFor(v)}" class="${cur.view === v ? 'on' : ''}">${t}</a>`;
-  const mob = (staff && !S.sid ? nav : nav.slice(0, 4)).map(([v, t, ic]) => `<a href="${staff && !S.sid ? '#/' + v : hrefFor(v)}" class="${cur.view === v ? 'on' : ''}">${icon(ic, 21)}<span>${t}</span></a>`).join('');
+  const count = (v) => (v === 'chat' ? '<span class="count chat-n" hidden></span>' : '');
+  const link = (v, t) => `<a href="${staff && !S.sid ? '#/' + v : hrefFor(v)}" class="${cur.view === v ? 'on' : ''}">${t}${count(v)}</a>`;
+  const mob = (staff && !S.sid ? nav.slice(0, 4) : ['home', 'tasks', 'tests', 'chat'].map((k) => nav.find((n) => n[0] === k))).map(([v, t, ic]) => `<a href="${staff && !S.sid ? '#/' + v : hrefFor(v)}" class="${cur.view === v ? 'on' : ''}">${icon(ic, 21)}<span>${t}</span>${count(v)}</a>`).join('');
   const more = !(staff && !S.sid) ? `<button data-act="menu-more">${icon('more', 21)}<span>Ещё</span></button>` : `<button data-act="menu-prof">${icon('user', 21)}<span>Профиль</span></button>`;
   return `<header class="topbar"><a class="brand" href="${staff ? '#/students' : '#/home'}">NMCHV<small>Student</small></a>
     <nav class="nav" aria-label="Основная навигация">${nav.map(([v, t]) => link(v, t)).join('')}</nav>
@@ -46,6 +49,7 @@ function shell() {
       <div class="menu-wrap"><button class="icon-btn" data-act="prof-menu" aria-label="Меню профиля" style="width:auto;border-radius:99px;padding:2px">${avatar(p)}</button>
         <div class="dropdown" id="prof-menu"><div class="who"><b>${esc(p.full_name)}</b><div class="xs muted">${esc(me.email)}</div></div><hr>
           <a href="#/profile">${icon('user', 17)} Профиль</a>
+          ${!(staff && !S.sid) ? NAV.filter(([v]) => ['route', 'goals', 'progress', 'library'].includes(v)).map(([v, t, ic]) => `<a class="m-only" href="${hrefFor(v)}">${icon(ic, 17)} ${t}</a>`).join('') : ''}
           ${!staff ? `<a href="#/reflection">${icon('msg', 17)} Рефлексия</a>` : ''}<a href="#/tools">${icon('tool', 17)} Инструменты NMCHV</a>
           ${staff ? `<a href="#/students">${icon('users', 17)} Ученики</a><a href="#/shared-library">${icon('book', 17)} Общая библиотека</a>` : ''}${me.role === 'admin' ? `<a href="#/admin">${icon('shield', 17)} Пользователи</a>` : ''}<hr>
           <button data-act="logout">${icon('logout', 17)} Выйти</button></div></div></div></header>
@@ -53,20 +57,21 @@ function shell() {
 }
 function ctxBar(stu) {
   if (!S.sid) return '';
-  const tabs = [['home', 'Обзор'], ['route', 'Маршрут'], ['goals', 'Цели'], ['tasks', 'Задачи'], ['progress', 'Прогресс'], ['library', 'Библиотека'], ['reflection', 'Рефлексия']];
+  const tabs = [['home', 'Обзор'], ['route', 'Маршрут'], ['goals', 'Цели'], ['tasks', 'Задачи'], ['progress', 'Прогресс'], ['library', 'Библиотека'], ['reflection', 'Рефлексия'], ['tests', 'Тесты']];
   const cur = parse().view;
-  return `<div class="ctx-bar no-print"><a href="#/students" class="small">← Ученики</a><div class="row" style="gap:10px">${avatar(stu, 'md')}<div><b>${esc(stu.full_name)}</b><div class="xs muted">Кабинет ученика</div></div></div><div class="ctx-tabs">${tabs.map(([v, t]) => `<a href="#/student/${S.sid}/${v}" class="${cur === v ? 'on' : ''}">${t}</a>`).join('')}</div></div>`;
+  return `<div class="ctx-bar no-print"><a href="#/students" class="small">← Ученики</a><div class="row" style="gap:10px">${avatar(stu, 'md')}<div><b>${esc(stu.full_name)}</b><div class="xs muted">Кабинет ученика</div></div></div><a class="btn sm" href="#/chat/${esc(S.sid)}">${icon('msg', 14)} Написать</a><div class="ctx-tabs">${tabs.map(([v, t]) => `<a href="#/student/${S.sid}/${v}" class="${cur === v ? 'on' : ''}">${t}</a>`).join('')}</div></div>`;
 }
 
 let shellFor = null;
 async function render(keepScroll = false) {
   const my = ++busy;
+  Chat.leave();
   const r = parse();
   S.sid = r.sid;
   if (!S.me) return renderAuth();
   const staff = isStaff();
   let view = r.view;
-  if (staff && !S.sid && ['', 'home', 'route', 'goals', 'tasks', 'progress', 'reflection', 'report'].includes(view)) { location.replace('#/students'); return; }
+  if (staff && !S.sid && ['', 'home', 'route', 'goals', 'tasks', 'progress', 'reflection', 'report', 'tests'].includes(view)) { location.replace('#/students'); return; }
   if (!staff && S.sid) { location.replace('#/home'); return; }
   if (!staff && (view === '' || view === 'students')) view = 'home';
 
@@ -84,7 +89,8 @@ async function render(keepScroll = false) {
     else if (view === 'admin') { if (S.me.role !== 'admin') throw new Error('Раздел только для администратора'); html = await People.adminView(); }
     else if (view === 'profile') { html = await People.profileView(); mount = People.profileMount; }
     else if (view === 'report') { html = await Prog.reportView(r.params); }
-    else if (STUDENT_VIEWS[view]) { const [fn, m] = STUDENT_VIEWS[view]; html = await fn(); mount = m; }
+    else if (view === 'chat') { html = await Chat.view(r.arg); mount = Chat.mount; }
+    else if (STUDENT_VIEWS[view]) { const [fn, m] = STUDENT_VIEWS[view]; html = await fn(r.arg); mount = m; }
     else html = `<section class="panel">${empty('Страница не найдена', 'file')}</section>`;
     if (my !== busy) return;
     $('#page-wrap').innerHTML = `<main>${stuCtx}${html}</main>`;
@@ -93,6 +99,7 @@ async function render(keepScroll = false) {
     window.scrollTo(0, sy);
     document.title = 'NMCHV Student';
     loadBell();
+    Chat.updateChatBadge();
   } catch (e) {
     if (e.status === 401) { S.me = null; return renderAuth(); }
     $('#page-wrap').innerHTML = `<main><section class="panel">${empty(e.message || 'Ошибка загрузки', 'file')}<div style="text-align:center"><a class="btn" href="#/">На главную</a></div></section></main>`;
@@ -112,7 +119,7 @@ async function loadBell() {
 }
 function bellHtml() {
   return `<div class="row sb" style="padding:12px 14px;border-bottom:1px solid var(--color-border)"><b>Уведомления</b><button class="link-btn" data-act="notif-all">Прочитать все</button></div>
-  ${NOTES.length ? NOTES.slice(0, 25).map((n) => `<a class="notif-item ${n.is_read ? '' : 'unread'}" href="${esc(n.link || '#/home')}" data-act="notif-read" data-id="${n.id}"><div class="small" style="font-weight:600">${esc(n.title)}</div>${n.body ? `<div class="xs muted">${esc(n.body)}</div>` : ''}<div class="xs muted" style="margin-top:2px">${ago(n.created_at)}</div></a>`).join('') : '<div class="empty small">Уведомлений нет</div>'}
+  ${NOTES.length ? NOTES.slice(0, 25).map((n) => `<a class="notif-item ${n.is_read ? '' : 'unread'}" href="${n.type === 'tutor_message' ? '#/chat' : n.type === 'tutor_test' ? '#/students' : '#/home'}" data-act="notif-read" data-id="${n.id}"><div class="small" style="font-weight:600">${esc(n.title)}</div>${n.body ? `<div class="xs muted">${esc(n.body)}</div>` : ''}<div class="xs muted" style="margin-top:2px">${ago(n.created_at)}</div></a>`).join('') : '<div class="empty small">Уведомлений нет</div>'}
   <div style="padding:10px 14px"><a class="small" href="#/profile">Настроить частоту</a></div>`;
 }
 function closeMenus() { $$('.dropdown.open').forEach((d) => d.classList.remove('open')); }
@@ -127,7 +134,7 @@ document.addEventListener('click', async (e) => {
   if (act === 'prof-menu') { $('#prof-menu').classList.toggle('open'); return; }
   if (act === 'menu-prof' || act === 'menu-more') { $('#prof-menu').classList.add('open'); e.stopPropagation(); return; }
   if (act === 'notif-all') { await api('/api/notifications/read', { method: 'POST', body: {} }); await loadBell(); $('#notif-panel').innerHTML = bellHtml(); return; }
-  if (act === 'notif-read') { api('/api/notifications/read', { method: 'POST', body: { id: +el.dataset.id } }).then(loadBell); closeMenus(); return; }
+  if (act === 'notif-read') { api('/api/notifications/read', { method: 'POST', body: { id: el.dataset.id } }).then(loadBell); closeMenus(); return; }
   if (el.tagName === 'SELECT' || el.matches('[data-chg]')) return;
   const fn = ACTS[act]; if (!fn) return;
   if (el.tagName === 'A' && !el.getAttribute('href')?.startsWith('#')) return;
@@ -188,9 +195,10 @@ async function renderAuth() {
     S.me = await api('/api/me');
   }
 
-  sb.auth.onAuthStateChange(async (event, session) => {
+  sb.auth.onAuthStateChange((event, session) => {
     if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
-      if (session) S.me = await api('/api/me');
+      // запросы к Supabase прямо внутри этого колбэка могут «повесить» клиент
+      if (session) setTimeout(async () => { S.me = await api('/api/me'); }, 0);
     } else if (event === 'SIGNED_OUT') {
       S.me = null;
       location.hash = '';
@@ -199,4 +207,5 @@ async function renderAuth() {
   });
 
   render();
+  setInterval(() => { if (S.me && !document.hidden) { Chat.updateChatBadge(); loadBell(); } }, 20000);
 })();
